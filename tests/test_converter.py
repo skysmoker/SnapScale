@@ -91,5 +91,21 @@ class ConverterTests(unittest.TestCase):
                 self.assertFalse(res.success)
 
 
+    def test_output_dir_creates_folder_and_saves_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "photo.png"
+            out_dir = tmp_path / "exported" / "sub"
+            Image.new("RGB", (100, 50), (20, 120, 220)).save(src, format="PNG")
+
+            res = convert_file(src, "JPG", scale_percent=80, quality=85, output_dir=out_dir)
+
+            self.assertTrue(res.success, res.message)
+            self.assertIsNotNone(res.output)
+            assert res.output is not None
+            self.assertTrue(res.output.exists())
+            self.assertEqual(res.output.parent, out_dir)
+            self.assertEqual(res.output.name, "photo_converted.jpg")
+
 if __name__ == "__main__":
     unittest.main()

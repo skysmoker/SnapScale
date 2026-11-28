@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 from PIL import Image, ImageOps
-from PyQt6.QtCore import QSize, Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QSignalBlocker, QSize, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QDragEnterEvent,
@@ -13,12 +13,13 @@ from PyQt6.QtGui import (
     QIcon,
     QImage,
     QKeyEvent,
-    QPainter,
+    QPainter, QPainterPath,
     QPalette,
     QPen,
     QPixmap,
 )
 from PyQt6.QtWidgets import (
+    QProxyStyle,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -34,6 +35,8 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QVBoxLayout,
     QWidget,
+    QApplication,
+    QPlainTextEdit,
 )
 
 from app.autostart import is_autostart_enabled, set_autostart_enabled
@@ -108,6 +111,48 @@ class DropFileListWidget(QListWidget):
                 return
         super().keyPressEvent(event)
 
+    def _local_urls_from_event(self, event) -> list[str]:
+        mime = event.mimeData() if event is not None else None
+        if mime is None or not mime.hasUrls():
+            return []
+        return [
+            url.toLocalFile()
+            for url in mime.urls()
+            if url.isLocalFile() and url.toLocalFile()
+        ]
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
+        if self._local_urls_from_event(event):
+            self.set_drag_active(True)
+            event.acceptProposedAction()
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # type: ignore[override]
+        if self._local_urls_from_event(event):
+            self.set_drag_active(True)
+            event.acceptProposedAction()
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:  # type: ignore[override]
+        self.set_drag_active(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
+        self.set_drag_active(False)
+        paths = self._local_urls_from_event(event)
+        if paths:
+            win = self.window()
+            if hasattr(win, "add_paths"):
+                win.add_paths(paths)
+            event.acceptProposedAction()
+            event.accept()
+        else:
+            event.ignore()
+
     def paintEvent(self, event) -> None:  # type: ignore[override]
         super().paintEvent(event)
         if self.count() == 0:
@@ -116,12 +161,12 @@ class DropFileListWidget(QListWidget):
             color = QColor(20, 184, 166) if self._drag_active else QColor(148, 163, 184)
             painter.setPen(color)
             text = (
-                "Отпустите файлы здесь, чтобы добавить в очередь"
+                "Отпустите файлы или папки здесь, чтобы добавить в очередь"
                 if self._drag_active
                 else self._placeholder_text
             )
             painter.drawText(
-                self.viewport().rect().adjusted(20, 20, -20, -20),
+                self.viewport().rect().adjusted(16, 12, -16, -12),
                 Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
                 text,
             )
@@ -137,12 +182,14 @@ class ConvertWorker(QThread):
         format_key: str,
         scale_percent: int,
         quality: int | None = None,
+        output_dir: Path | None = None,
     ) -> None:
         super().__init__()
         self.files = files
         self.format_key = format_key
         self.scale_percent = scale_percent
         self.quality = quality
+        self.output_dir = output_dir
 
     def run(self) -> None:
         results: list[ConversionResult] = []
@@ -154,11 +201,76 @@ class ConvertWorker(QThread):
                 self.format_key,
                 self.scale_percent,
                 quality=self.quality,
+                output_dir=self.output_dir,
             )
             results.append(res)
             self.progress.emit(index, total, f"Обработано: {file_path.name}")
         self.finished_batch.emit(results)
 
+class _ArrowProxyStyle(QProxyStyle):
+    def drawPrimitive(self, element, option, painter, widget=None):
+        if element == self.PrimitiveElement.PE_IndicatorArrowDown and isinstance(painter, QPainter):
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            pen = painter.pen()
+            pen.setWidthF(1.8)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            r = option.rect
+            cx = r.center().x()
+            cy = r.center().y()
+            painter.drawLine(int(cx - 4), int(cy - 2), int(cx), int(cy + 2))
+            painter.drawLine(int(cx), int(cy + 2), int(cx + 4), int(cy - 2))
+            painter.restore()
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+
+def _format_file_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} Б"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} КБ"
+    return f"{num_bytes / (1024 * 1024):.2f} МБ"
+
+
+class _ComboBox(QComboBox):
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+
+        w = self.width()
+        h = self.height()
+        arrow_w = 22
+        x0 = max(1, w - arrow_w)
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(1.0, 1.0, float(max(1, w - 2)), float(max(1, h - 2)), 7.0, 7.0)
+        painter.setClipPath(clip_path)
+
+        bg = self.palette().color(QWidget.backgroundRole(self))
+        if not self.isEnabled():
+            bg.setAlpha(150)
+        painter.fillRect(x0, 1, max(1, w - x0 - 1), max(1, h - 2), bg)
+
+        fg = self.palette().color(self.foregroundRole())
+        fg.setAlpha(110 if not self.isEnabled() else 215)
+
+        pen = painter.pen()
+        pen.setColor(fg)
+        pen.setWidthF(1.8)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+
+        cx = x0 + arrow_w // 2
+        cy = h // 2
+        painter.drawLine(cx - 4, cy - 2, cx, cy + 2)
+        painter.drawLine(cx, cy + 2, cx + 4, cy - 2)
+        painter.end()
 
 class SnapScaleWindow(QWidget):
     paths_received = pyqtSignal(list)
@@ -166,7 +278,7 @@ class SnapScaleWindow(QWidget):
     def __init__(self, initial_paths: list[str] | None = None) -> None:
         super().__init__()
         self.setWindowTitle("SnapScale")
-        self.setMinimumSize(560, 540)
+        self.setMinimumSize(580, 560)
         self.setAcceptDrops(True)
 
         self._icon_path = resource_path("assets", "snapscale.ico")
@@ -179,9 +291,12 @@ class SnapScaleWindow(QWidget):
         self.worker: ConvertWorker | None = None
         self._scale_buttons: dict[int, QPushButton] = {}
 
+        self.setStyle(_ArrowProxyStyle(self.style()))
         self._build_ui()
         self._apply_theme()
         self._load_autostart_state()
+        self.remove_btn.setEnabled(False)
+        self.clear_btn.setEnabled(False)
         self._refresh_inspector()
 
         self.paths_received.connect(self._on_external_paths)
@@ -197,14 +312,14 @@ class SnapScaleWindow(QWidget):
 
     def _make_field_label(self, text: str) -> QLabel:
         lbl = QLabel(text)
-        lbl.setMinimumHeight(34)
+        lbl.setMinimumHeight(22)
         lbl.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
         return lbl
 
     def _build_ui(self) -> None:
         root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(18, 16, 18, 16)
-        root_layout.setSpacing(12)
+        root_layout.setContentsMargins(12, 7, 12, 7)
+        root_layout.setSpacing(5)
 
         header_row = QHBoxLayout()
         header_row.setSpacing(12)
@@ -241,16 +356,21 @@ class SnapScaleWindow(QWidget):
         self.files_card = QFrame()
         self.files_card.setObjectName("Card")
         files_outer = QVBoxLayout(self.files_card)
-        files_outer.setContentsMargins(12, 12, 12, 12)
-        files_outer.setSpacing(8)
+        files_outer.setContentsMargins(9, 6, 9, 6)
+        files_outer.setSpacing(4)
 
         queue_preview_row = QHBoxLayout()
         queue_preview_row.setSpacing(12)
 
         self.file_list = DropFileListWidget(
-            "Перетащите сюда изображения мышкой\nили нажмите «Добавить файлы...»\n\nDelete или двойной клик — удалить файл из очереди"
+            "Перетащите сюда файлы или папки\n"
+            "Форматы: JPG, PNG, WEBP, BMP, GIF, TIFF, ICO, TGA (и HEIC/AVIF при наличии плагинов)\n"
+            "Любое разрешение\n"
+            "Delete или двойной клик — убрать из очереди"
         )
-        self.file_list.setMinimumHeight(145)
+        self.file_list.setMinimumHeight(88)
+        self.file_list.setAcceptDrops(True)
+        self.file_list.viewport().setAcceptDrops(True)
         self.file_list.remove_requested.connect(self._remove_file_at)
         self.file_list.itemDoubleClicked.connect(self._on_item_double_clicked)
         self.file_list.currentRowChanged.connect(lambda _row: self._refresh_inspector())
@@ -266,7 +386,7 @@ class SnapScaleWindow(QWidget):
         self.preview_label = QLabel("Нет превью")
         self.preview_label.setObjectName("PreviewImage")
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.setMinimumHeight(104)
+        self.preview_label.setMinimumHeight(68)
         preview_layout.addWidget(self.preview_label)
 
         self.dims_label = QLabel("Размер: —")
@@ -288,13 +408,27 @@ class SnapScaleWindow(QWidget):
         files_btn_row.setSpacing(8)
         self.add_btn = QPushButton("Добавить файлы...")
         self.add_btn.clicked.connect(self._on_add_files)
+        self.remove_btn = QPushButton("Удалить")
+        self.remove_btn.setObjectName("SecondaryButton")
+        self.remove_btn.clicked.connect(lambda: self._remove_file_at(self.file_list.currentRow()))
+
         self.clear_btn = QPushButton("Очистить")
         self.clear_btn.setObjectName("SecondaryButton")
         self.clear_btn.clicked.connect(self._on_clear_files)
         files_btn_row.addWidget(self.add_btn)
+        files_btn_row.addWidget(self.remove_btn)
         files_btn_row.addWidget(self.clear_btn)
         files_btn_row.addStretch()
         files_outer.addLayout(files_btn_row)
+
+        self.add_folder_btn = QPushButton("Добавить папку...")
+        self.add_folder_btn.setObjectName("SecondaryButton")
+        self.add_folder_btn.clicked.connect(self._on_add_folder)
+        files_btn_row.addWidget(self.add_folder_btn)
+
+        self.include_subfolders_checkbox = QCheckBox("Включать подпапки")
+        self.include_subfolders_checkbox.setChecked(True)
+        files_outer.addWidget(self.include_subfolders_checkbox)
 
         root_layout.addWidget(self.files_card)
 
@@ -302,16 +436,24 @@ class SnapScaleWindow(QWidget):
         settings_card = QFrame()
         settings_card.setObjectName("Card")
         settings_layout = QVBoxLayout(settings_card)
-        settings_layout.setContentsMargins(12, 12, 12, 12)
-        settings_layout.setSpacing(10)
+        settings_layout.setContentsMargins(9, 6, 9, 6)
+        settings_layout.setSpacing(4)
 
         form = QFormLayout()
         form.setHorizontalSpacing(14)
-        form.setVerticalSpacing(10)
+        form.setVerticalSpacing(4)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
         form.setFormAlignment(Qt.AlignmentFlag.AlignVCenter)
 
-        self.format_combo = QComboBox()
+        self.preset_combo = _ComboBox()
+        self.preset_combo.addItem("Свой выбор", userData=None)
+        self.preset_combo.addItem("Web / Мессенджер (WEBP, 80%, q85)", userData=("WEBP", 80, 85))
+        self.preset_combo.addItem("Миниатюра (JPG, 40%, q75)", userData=("JPG", 40, 75))
+        self.preset_combo.addItem("Высокое качество (PNG, 100%)", userData=("PNG", 100, None))
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+        form.addRow(self._make_field_label("Пресет:"), self.preset_combo)
+
+        self.format_combo = _ComboBox()
         for key, spec in SUPPORTED_FORMATS.items():
             suffix = ""
             if key == "HEIC" and not HAS_HEIF:
@@ -325,15 +467,15 @@ class SnapScaleWindow(QWidget):
         self.format_combo.currentIndexChanged.connect(self._on_format_changed)
         form.addRow(self._make_field_label("Формат:"), self.format_combo)
 
-        self.quality_label = self._make_field_label("????????:")
-        self.quality_combo = QComboBox()
+        self.quality_label = self._make_field_label("Качество:")
+        self.quality_combo = _ComboBox()
         for q_label, q_val in (
-            ("95% ? ????????", 95),
-            ("92% ? ?? ????????? ??? JPG", 92),
-            ("90% ? ???????", 90),
-            ("85% ? ????????????????", 85),
-            ("75% ? ??????????", 75),
-            ("60% ? ??????????? ???", 60),
+            ("95% — максимум", 95),
+            ("92% — по умолчанию для JPG", 92),
+            ("90% — высокое", 90),
+            ("85% — сбалансированное", 85),
+            ("75% — компактное", 75),
+            ("60% — минимальный вес", 60),
         ):
             self.quality_combo.addItem(q_label, userData=q_val)
         form.addRow(self.quality_label, self.quality_combo)
@@ -341,7 +483,7 @@ class SnapScaleWindow(QWidget):
 
         scale_row = QHBoxLayout()
         scale_row.setSpacing(6)
-        self.scale_combo = QComboBox()
+        self.scale_combo = _ComboBox()
         for label, percent in SCALE_OPTIONS:
             self.scale_combo.addItem(label, userData=percent)
         self.scale_combo.currentIndexChanged.connect(self._on_scale_combo_changed)
@@ -354,7 +496,7 @@ class SnapScaleWindow(QWidget):
             chip.setObjectName("ScaleChip")
             chip.setCheckable(True)
             chip.setFixedWidth(48)
-            chip.setMinimumHeight(34)
+            chip.setMinimumHeight(22)
             chip.clicked.connect(lambda _checked=False, p=percent: self._select_scale(p))
             self._scale_group.addButton(chip)
             self._scale_buttons[percent] = chip
@@ -365,9 +507,35 @@ class SnapScaleWindow(QWidget):
 
         settings_layout.addLayout(form)
 
+        dest_row = QHBoxLayout()
+        dest_row.setSpacing(6)
+        self.output_mode_combo = _ComboBox()
+        self.output_mode_combo.addItem("Рядом с исходником", userData="source")
+        self.output_mode_combo.addItem("Указанная папка", userData="custom")
+        self.output_mode_combo.currentIndexChanged.connect(self._on_output_mode_changed)
+        dest_row.addWidget(self.output_mode_combo)
+
+        self.output_dir_label = QLabel("Папка не выбрана")
+        self.output_dir_label.setObjectName("MutedLabel")
+        self.output_dir_label.setMinimumWidth(120)
+        dest_row.addWidget(self.output_dir_label, stretch=1)
+
+        self.browse_output_btn = QPushButton("Обзор...")
+        self.browse_output_btn.setObjectName("SecondaryButton")
+        self.browse_output_btn.clicked.connect(self._on_browse_output_dir)
+        dest_row.addWidget(self.browse_output_btn)
+        form.addRow(self._make_field_label("Сохранять:"), dest_row)
+        self._custom_output_dir: Path | None = None
+        self._sync_output_dir_controls()
+
+        checks_box = QVBoxLayout()
+        checks_box.setSpacing(5)
+        self.auto_open_folder_checkbox = QCheckBox("Открывать папку после завершения")
         self.autostart_checkbox = QCheckBox("Запускать SnapScale при входе в Windows")
         self.autostart_checkbox.toggled.connect(self._on_autostart_toggled)
-        settings_layout.addWidget(self.autostart_checkbox)
+        checks_box.addWidget(self.auto_open_folder_checkbox)
+        checks_box.addWidget(self.autostart_checkbox)
+        settings_layout.addLayout(checks_box)
 
         root_layout.addWidget(settings_card)
 
@@ -376,10 +544,47 @@ class SnapScaleWindow(QWidget):
         self.progress_bar.setTextVisible(True)
         root_layout.addWidget(self.progress_bar)
 
+        status_row = QHBoxLayout()
+        status_row.setSpacing(8)
+
         self.status_label = QLabel("Очередь пуста — добавьте файлы или перетащите их в окно.")
         self.status_label.setObjectName("StatusLabel")
-        self.status_label.setWordWrap(True)
-        root_layout.addWidget(self.status_label)
+        self.status_label.setMinimumHeight(20)
+        self.status_label.setMaximumHeight(22)
+        status_row.addWidget(self.status_label, stretch=1)
+
+        self.step_counter_label = QLabel("0 / 0")
+        self.step_counter_label.setObjectName("MonoCounterLabel")
+        self.step_counter_label.setMinimumHeight(20)
+        self.step_counter_label.setMaximumHeight(22)
+        status_row.addWidget(self.step_counter_label)
+
+        self.stage_badge = QLabel("Готов")
+        self.stage_badge.setObjectName("StageBadgeIdle")
+        self.stage_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.stage_badge.setMinimumSize(76, 20)
+        self.stage_badge.setMaximumHeight(22)
+        status_row.addWidget(self.stage_badge)
+
+        root_layout.addLayout(status_row)
+
+        self.summary_label = QLabel("")
+        self.summary_label.setObjectName("MutedLabel")
+        self.summary_label.setWordWrap(True)
+        self.summary_label.hide()
+        root_layout.addWidget(self.summary_label)
+
+        self.error_log_box = QPlainTextEdit()
+        self.error_log_box.setReadOnly(True)
+        self.error_log_box.setMaximumHeight(120)
+        self.error_log_box.setPlaceholderText("Подробный лог ошибок появится при сбоях конвертации.")
+        self.error_log_box.hide()
+        root_layout.addWidget(self.error_log_box)
+
+        self.copy_log_btn = QPushButton("Скопировать лог")
+        self.copy_log_btn.setObjectName("SecondaryButton")
+        self.copy_log_btn.clicked.connect(self._on_copy_error_log)
+        self.copy_log_btn.hide()
 
         action_row = QHBoxLayout()
         action_row.setSpacing(10)
@@ -388,16 +593,31 @@ class SnapScaleWindow(QWidget):
         self.open_folder_btn.setEnabled(False)
         self.open_folder_btn.clicked.connect(self._on_open_folder)
         action_row.addWidget(self.open_folder_btn)
+        action_row.addWidget(self.copy_log_btn)
         action_row.addStretch()
 
         self.convert_btn = QPushButton("Конвертировать")
         self.convert_btn.setObjectName("PrimaryButton")
-        self.convert_btn.setMinimumHeight(38)
+        self.convert_btn.setMinimumHeight(28)
         self.convert_btn.setMinimumWidth(156)
         self.convert_btn.setDefault(True)
         self.convert_btn.clicked.connect(self._on_convert_clicked)
         action_row.addWidget(self.convert_btn)
         root_layout.addLayout(action_row)
+
+        footer_row = QHBoxLayout()
+        footer_row.setContentsMargins(2, 2, 2, 0)
+        self.copyright_label = QLabel("© Ivan Cherkez")
+        self.copyright_label.setObjectName("MutedLabel")
+        footer_row.addWidget(self.copyright_label)
+        footer_row.addStretch()
+
+        self.repo_link_label = QLabel('<a href="https://github.com/skysmoker">GitHub</a> | <a href="https://t.me/SkySmoker">@skysmoker</a>')
+        self.repo_link_label.setTextFormat(Qt.TextFormat.RichText)
+        self.repo_link_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.repo_link_label.setOpenExternalLinks(True)
+        footer_row.addWidget(self.repo_link_label)
+        root_layout.addLayout(footer_row)
 
     def _refresh_inspector(self) -> None:
         row = self.file_list.currentRow()
@@ -421,17 +641,22 @@ class SnapScaleWindow(QWidget):
             self.preview_label.setPixmap(QPixmap())
             self.preview_label.setText("Превью недоступно")
 
+        try:
+            size_str = _format_file_size(path.stat().st_size)
+        except OSError:
+            size_str = "—"
+
         scale = int(self.scale_combo.currentData() or 100)
         if dims is not None:
             w, h = dims
             if scale >= 100:
-                self.dims_label.setText(f"{w}×{h} → {w}×{h}")
+                self.dims_label.setText(f"{w}×{h} → {w}×{h} · {size_str}")
             else:
                 nw = max(1, round(w * scale / 100.0))
                 nh = max(1, round(h * scale / 100.0))
-                self.dims_label.setText(f"{w}×{h} → {nw}×{nh}")
+                self.dims_label.setText(f"{w}×{h} → {nw}×{nh} ({scale}%) · {size_str}")
         else:
-            self.dims_label.setText("Размер: —")
+            self.dims_label.setText(f"Размер: — · {size_str}")
 
         fmt_key = str(self.format_combo.currentData() or "JPG")
         spec = SUPPORTED_FORMATS.get(fmt_key)
@@ -442,6 +667,23 @@ class SnapScaleWindow(QWidget):
             self.alpha_hint_label.show()
         else:
             self.alpha_hint_label.hide()
+
+    def _apply_preset(self, format_key: str, scale_percent: int, quality: int | None) -> None:
+        fmt_idx = self.format_combo.findData(format_key)
+        if fmt_idx >= 0:
+            self.format_combo.setCurrentIndex(fmt_idx)
+        self._select_scale(scale_percent)
+        if quality is not None:
+            q_idx = self.quality_combo.findData(quality)
+            if q_idx >= 0:
+                self.quality_combo.setCurrentIndex(q_idx)
+        self._refresh_inspector()
+
+    def _on_preset_changed(self, index: int) -> None:
+        preset = self.preset_combo.itemData(index)
+        if isinstance(preset, tuple) and len(preset) == 3:
+            fmt_key, scale_percent, quality = preset
+            self._apply_preset(fmt_key, scale_percent, quality)
 
     def _select_scale(self, percent: int) -> None:
         idx = self.scale_combo.findData(percent)
@@ -508,21 +750,22 @@ class SnapScaleWindow(QWidget):
             QWidget {{
                 color: {text_main};
                 font-family: "Segoe UI Variable", "Segoe UI";
-                font-size: 9.5pt;
+                font-size: 8.5pt;
             }}
             SnapScaleWindow {{
                 background-color: {win_bg};
             }}
             QLabel#TitleLabel {{
-                font-size: 15pt;
+                font-size: 13pt;
                 font-weight: 700;
                 color: {text_main};
             }}
-            QLabel#SubtitleLabel, QLabel#StatusLabel, QLabel#MetaLabel {{
+            QLabel#SubtitleLabel, QLabel#StatusLabel, QLabel#MetaLabel, QLabel#MutedLabel {{
                 color: {text_muted};
             }}
             QLabel#MetaLabel {{
-                font-size: 8.5pt;
+                font-family: "Cascadia Mono", "Consolas", "Segoe UI Variable", "Segoe UI";
+                font-size: 8pt;
                 font-weight: 600;
             }}
             QLabel#AlphaHintLabel {{
@@ -537,6 +780,7 @@ class SnapScaleWindow(QWidget):
                 color: {badge_fg};
                 border-radius: 10px;
                 padding: 4px 10px;
+                font-family: "Cascadia Mono", "Consolas", "Segoe UI Variable", "Segoe UI";
                 font-weight: 600;
             }}
             QFrame#AccentLine {{
@@ -571,18 +815,19 @@ class SnapScaleWindow(QWidget):
             }}
             QComboBox {{
                 background-color: {input_bg};
+                color: {text_main};
                 border: 1px solid {card_border};
                 border-radius: 8px;
-                padding: 5px 28px 5px 10px;
-                min-height: 34px;
+                padding: 4px 26px 4px 9px;
+                min-height: 22px;
             }}
             QComboBox:hover {{
                 border-color: #14b8a6;
             }}
             QComboBox::drop-down {{
-                subcontrol-origin: border;
-                subcontrol-position: top right;
-                width: 24px;
+                subcontrol-origin: padding;
+                subcontrol-position: center right;
+                width: 22px;
                 border: none;
                 background: transparent;
             }}
@@ -656,6 +901,7 @@ class SnapScaleWindow(QWidget):
                 border-radius: 7px;
                 text-align: center;
                 height: 20px;
+                font-family: "Cascadia Mono", "Consolas", "Segoe UI Variable", "Segoe UI";
                 font-weight: 600;
             }}
             QProgressBar::chunk {{
@@ -664,6 +910,40 @@ class SnapScaleWindow(QWidget):
                     stop:0 #0d9488, stop:1 #14b8a6
                 );
                 border-radius: 6px;
+            }}
+
+            QLabel#MonoCounterLabel {{
+                font-family: "Cascadia Mono", "Consolas", "Segoe UI Variable", "Segoe UI";
+                font-size: 8pt;
+                font-weight: 600;
+                color: {text_muted};
+            }}
+            QLabel#StageBadgeIdle, QLabel#StageBadgeActive, QLabel#StageBadgeOk, QLabel#StageBadgeWarn, QLabel#StageBadgeErr {{
+                font-family: "Cascadia Mono", "Consolas", "Segoe UI Variable", "Segoe UI";
+                font-size: 7.5pt;
+                font-weight: 700;
+                border-radius: 6px;
+                padding: 1px 7px;
+            }}
+            QLabel#StageBadgeIdle {{
+                background-color: {sec_bg};
+                color: {text_muted};
+            }}
+            QLabel#StageBadgeActive {{
+                background-color: {badge_bg};
+                color: {badge_fg};
+            }}
+            QLabel#StageBadgeOk {{
+                background-color: #dcfce7;
+                color: #166534;
+            }}
+            QLabel#StageBadgeWarn {{
+                background-color: {hint_bg};
+                color: {hint_fg};
+            }}
+            QLabel#StageBadgeErr {{
+                background-color: #fee2e2;
+                color: #991b1b;
             }}
         """)
 
@@ -701,20 +981,51 @@ class SnapScaleWindow(QWidget):
             self._remove_file_at(row)
 
     def _remove_file_at(self, row: int) -> None:
-        if 0 <= row < len(self.files):
-            removed = self.files.pop(row)
-            self._file_meta.pop(removed, None)
-            self.file_list.takeItem(row)
-            self._update_count_badge()
-            self.status_label.setText(f"В очереди: {len(self.files)}")
-            self._refresh_inspector()
-            self.file_list.viewport().update()
+        if row < 0 or row >= len(self.files):
+            return
+        removed = self.files.pop(row)
+        self._file_meta.pop(removed, None)
+        with QSignalBlocker(self.file_list):
+            taken = self.file_list.takeItem(row)
+            del taken
+            has_files = bool(self.files)
+            self.file_list.setCurrentRow(min(row, len(self.files) - 1) if has_files else -1)
+        if hasattr(self, "remove_btn"):
+            self.remove_btn.setEnabled(has_files)
+        if hasattr(self, "clear_btn"):
+            self.clear_btn.setEnabled(has_files)
+        self._update_count_badge()
+        if hasattr(self, "step_counter_label"):
+            self.step_counter_label.setText(f"0 / {len(self.files)}")
+        self._set_stage_badge("Готов", "idle")
+        self.status_label.setText(
+            f"В очереди: {len(self.files)}"
+            if has_files
+            else "Очередь пуста — добавьте файлы или перетащите их в окно."
+        )
+        self._refresh_inspector()
+        self.file_list.viewport().update()
+
+    def _collect_input_files(self, raw_paths: list[str]) -> list[Path]:
+        include_sub = self.include_subfolders_checkbox.isChecked()
+        collected: list[Path] = []
+        for raw in raw_paths:
+            p = Path(raw)
+            if not p.exists():
+                continue
+            if p.is_file():
+                collected.append(p)
+            elif p.is_dir():
+                entries = p.rglob("*") if include_sub else p.iterdir()
+                for item in sorted(entries, key=lambda item: str(item).lower()):
+                    if item.is_file():
+                        collected.append(item)
+        return collected
 
     def add_paths(self, raw_paths: list[str]) -> None:
         existing = {p.resolve() for p in self.files if p.exists()}
         added = 0
-        for raw in raw_paths:
-            p = Path(raw)
+        for p in self._collect_input_files(raw_paths):
             if not p.exists() or not p.is_file():
                 continue
             if p.suffix.lower() not in ALL_INPUT_EXTENSIONS:
@@ -731,6 +1042,8 @@ class SnapScaleWindow(QWidget):
                 self.file_list.addItem(item)
                 added += 1
         if added > 0:
+            self.remove_btn.setEnabled(True)
+            self.clear_btn.setEnabled(True)
             if self.file_list.currentRow() < 0:
                 self.file_list.setCurrentRow(0)
             self._update_count_badge()
@@ -740,6 +1053,10 @@ class SnapScaleWindow(QWidget):
             self._refresh_inspector()
             self.file_list.viewport().update()
 
+    def _on_add_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Выберите папку с изображениями", "")
+        if folder:
+            self.add_paths([folder])
     def _on_add_files(self) -> None:
         exts = " ".join(f"*{ext}" for ext in sorted(ALL_INPUT_EXTENSIONS))
         selected, _ = QFileDialog.getOpenFileNames(
@@ -751,11 +1068,21 @@ class SnapScaleWindow(QWidget):
         if selected:
             self.add_paths(selected)
 
+
     def _on_clear_files(self) -> None:
         self.files.clear()
         self._file_meta.clear()
-        self.file_list.clear()
+        with QSignalBlocker(self.file_list):
+            self.file_list.clear()
+            self.file_list.setCurrentRow(-1)
+        if hasattr(self, "remove_btn"):
+            self.remove_btn.setEnabled(False)
+        if hasattr(self, "clear_btn"):
+            self.clear_btn.setEnabled(False)
         self._update_count_badge()
+        if hasattr(self, "step_counter_label"):
+            self.step_counter_label.setText("0 / 0")
+        self._set_stage_badge("Очищено", "idle")
         self.progress_bar.setValue(0)
         self.status_label.setText("Очередь очищена.")
         self._refresh_inspector()
@@ -807,19 +1134,44 @@ class SnapScaleWindow(QWidget):
             if isinstance(q_data, int):
                 quality = q_data
 
+        output_dir = self._resolve_output_dir()
+        if self.output_mode_combo.currentData() == "custom" and output_dir is None:
+            QMessageBox.warning(self, "SnapScale", "Выберите папку назначения или переключите режим на \"Рядом с исходником\".")
+            self._set_controls_enabled(True)
+            return
+
         self.worker = ConvertWorker(
             list(self.files),
             format_key,
             scale_percent,
             quality=quality,
+            output_dir=output_dir,
         )
         self.worker.progress.connect(self._on_progress)
         self.worker.finished_batch.connect(self._on_finished_batch)
         self.worker.start()
 
+    def _set_stage_badge(self, text_val: str, state: str) -> None:
+        if not hasattr(self, "stage_badge"):
+            return
+        obj_map = {
+            "active": "StageBadgeActive",
+            "ok": "StageBadgeOk",
+            "warn": "StageBadgeWarn",
+            "err": "StageBadgeErr",
+            "idle": "StageBadgeIdle",
+        }
+        self.stage_badge.setObjectName(obj_map.get(state, "StageBadgeIdle"))
+        self.stage_badge.setText(text_val)
+        self.stage_badge.style().unpolish(self.stage_badge)
+        self.stage_badge.style().polish(self.stage_badge)
+
     def _on_progress(self, current: int, total: int, text: str) -> None:
-        self.progress_bar.setMaximum(total)
+        self.progress_bar.setMaximum(max(1, total))
         self.progress_bar.setValue(current)
+        if hasattr(self, "step_counter_label"):
+            self.step_counter_label.setText(f"{current} / {total}")
+        self._set_stage_badge("В работе", "active")
         self.status_label.setText(text)
 
     def _on_finished_batch(self, results: list[ConversionResult]) -> None:
@@ -833,23 +1185,94 @@ class SnapScaleWindow(QWidget):
             self.last_output_dir = ok_items[-1].output.parent
             self.open_folder_btn.setEnabled(True)
 
+        if ok_items and self.auto_open_folder_checkbox.isChecked() and self.last_output_dir is not None:
+            try:
+                os.startfile(str(self.last_output_dir))
+            except OSError:
+                pass
+
+        fmt_key = str(self.format_combo.currentData() or "")
+        scale_val = self.scale_combo.currentData()
+        self.summary_label.setText(
+            f"Сводка: всего {len(results)}, успешно {len(ok_items)}, ошибок {len(fail_items)} "
+            f"(формат: {fmt_key}, масштаб: {scale_val}%)."
+        )
+        self.summary_label.show()
+
+        if hasattr(self, "step_counter_label"):
+            self.step_counter_label.setText(f"{len(results)} / {len(results)}")
         if not fail_items:
+            self._set_stage_badge("Успех", "ok")
             self.status_label.setText(f"Готово: {len(ok_items)} из {len(results)} успешно.")
+            self.error_log_box.clear()
+            self.error_log_box.hide()
+            self.copy_log_btn.hide()
         else:
+            self._set_stage_badge("Ошибка", "err" if not ok_items else "warn")
             self.status_label.setText(
                 f"Готово: {len(ok_items)} из {len(results)}, ошибок: {len(fail_items)}."
             )
-            details = "\n".join(f"{r.source.name}: {r.message}" for r in fail_items[:10])
+            log_lines = [
+                f"[{idx}] {r.source.name} ({r.source}) — {r.message}"
+                for idx, r in enumerate(fail_items, start=1)
+            ]
+            self.error_log_box.setPlainText("\n".join(log_lines))
+            self.error_log_box.show()
+            self.copy_log_btn.show()
+            preview = "\n".join(f"{r.source.name}: {r.message}" for r in fail_items[:6])
+            extra = f"\n...ещё {len(fail_items) - 6} (полный лог ниже в окне)" if len(fail_items) > 6 else ""
             QMessageBox.warning(
                 self,
                 "SnapScale — завершено с ошибками",
-                f"Успешно: {len(ok_items)} из {len(results)}\n\n{details}",
+                f"Успешно: {len(ok_items)} из {len(results)}\n\n{preview}{extra}",
             )
+
+    def _on_copy_error_log(self) -> None:
+        text = self.error_log_box.toPlainText().strip()
+        if not text:
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(text)
+            self.status_label.setText("Лог ошибок скопирован в буфер обмена.")
+
+    def _resolve_output_dir(self) -> Path | None:
+        if self.output_mode_combo.currentData() == "custom":
+            return self._custom_output_dir
+        return None
+
+    def _sync_output_dir_controls(self) -> None:
+        is_custom = self.output_mode_combo.currentData() == "custom"
+        self.output_dir_label.setEnabled(is_custom)
+        self.browse_output_btn.setEnabled(is_custom)
+        if not is_custom:
+            self.output_dir_label.setText("Рядом с исходным файлом")
+        elif self._custom_output_dir is not None:
+            self.output_dir_label.setText(str(self._custom_output_dir))
+        else:
+            self.output_dir_label.setText("Папка не выбрана")
+
+    def _on_output_mode_changed(self, _index: int) -> None:
+        self._sync_output_dir_controls()
+
+    def _on_browse_output_dir(self) -> None:
+        start_dir = str(self._custom_output_dir) if self._custom_output_dir else str(Path.home())
+        selected = QFileDialog.getExistingDirectory(self, "Выберите папку для сохранения", start_dir)
+        if selected:
+            self._custom_output_dir = Path(selected)
+            self._sync_output_dir_controls()
 
     def _set_controls_enabled(self, enabled: bool) -> None:
         self.add_btn.setEnabled(enabled)
-        self.clear_btn.setEnabled(enabled)
+        self.add_folder_btn.setEnabled(enabled)
+        self.include_subfolders_checkbox.setEnabled(enabled)
+        has_files = bool(self.files)
+        self.clear_btn.setEnabled(enabled and has_files)
+        if hasattr(self, "remove_btn"):
+            self.remove_btn.setEnabled(enabled and has_files)
         self.format_combo.setEnabled(enabled)
+        if hasattr(self, "preset_combo"):
+            self.preset_combo.setEnabled(enabled)
         self.scale_combo.setEnabled(enabled)
         self.convert_btn.setEnabled(enabled)
         for btn in self._scale_buttons.values():
