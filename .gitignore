@@ -1,0 +1,12 @@
+﻿.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.spec
+msix/layout/
+msix/*.msix
+msix/*.appx
+msix/*.pfx
+msix/*.cer
