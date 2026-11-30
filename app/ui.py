@@ -1069,7 +1069,26 @@ class SnapScaleWindow(QWidget):
             self.add_paths(selected)
 
 
+    def _stop_preview_workers(self, wait_ms: int = 1000) -> None:
+        workers = list(self.preview_workers)
+        self.preview_workers.clear()
+        for w in workers:
+            try:
+                w.preview_ready.disconnect(self._on_preview_ready)
+            except (TypeError, RuntimeError):
+                pass
+            if w.isRunning():
+                w.quit()
+                w.wait(wait_ms)
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._stop_preview_workers(wait_ms=1000)
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.wait(3000)
+        super().closeEvent(event)
+
     def _on_clear_files(self) -> None:
+        self._stop_preview_workers(wait_ms=300)
         self.files.clear()
         self._file_meta.clear()
         with QSignalBlocker(self.file_list):
@@ -1093,27 +1112,9 @@ class SnapScaleWindow(QWidget):
         if target_dir and target_dir.exists():
             os.startfile(str(target_dir))
 
-    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls():
-            self.file_list.set_drag_active(True)
-            event.acceptProposedAction()
-        else:
-            event.ignore()
-
     def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:  # type: ignore[override]
         self.file_list.set_drag_active(False)
         super().dragLeaveEvent(event)
-
-    def dropEvent(self, event: QDropEvent) -> None:
-        self.file_list.set_drag_active(False)
-        paths = [
-            url.toLocalFile()
-            for url in event.mimeData().urls()
-            if url.isLocalFile()
-        ]
-        if paths:
-            self.add_paths(paths)
-            event.acceptProposedAction()
 
     def _on_convert_clicked(self) -> None:
         if not self.files:

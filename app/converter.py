@@ -7,6 +7,7 @@ from typing import Any
 from PIL import Image, ImageOps
 
 from app.formats import ImageFormatSpec, SUPPORTED_FORMATS
+from app.logger import logger
 
 VALID_SCALES = (100, 80, 60, 40)
 
@@ -115,4 +116,5 @@ def convert_file(
             prepared.save(output_path, **save_kwargs)
             return ConversionResult(source, output_path, True, "Готово")
     except Exception as exc:
+        logger.error("Failed to convert %s to %s: %s", source, format_key, exc)
         return ConversionResult(source, None, False, str(exc))

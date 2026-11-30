@@ -9,7 +9,6 @@ from PIL import Image
 
 from app.converter import convert_file
 
-
 class ConverterTests(unittest.TestCase):
     def test_resize_scales_100_80_60_40(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -90,7 +89,6 @@ class ConverterTests(unittest.TestCase):
                 res = convert_file(src, "JPG", scale_percent=100, quality=bad)
                 self.assertFalse(res.success)
 
-
     def test_output_dir_creates_folder_and_saves_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -106,6 +104,52 @@ class ConverterTests(unittest.TestCase):
             self.assertTrue(res.output.exists())
             self.assertEqual(res.output.parent, out_dir)
             self.assertEqual(res.output.name, "photo_converted.jpg")
+
+    def test_missing_file_returns_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does_not_exist.png"
+            res = convert_file(missing, "PNG", scale_percent=100)
+            self.assertFalse(res.success)
+            self.assertIsNone(res.output)
+
+    def test_unsupported_format_returns_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "sample.png"
+            Image.new("RGB", (16, 16), (10, 20, 30)).save(src, "PNG")
+            res = convert_file(src, "UNKNOWN_FMT", scale_percent=100)
+            self.assertFalse(res.success)
+            self.assertIsNone(res.output)
+
+    def test_corrupted_image_returns_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "broken.png"
+            bad.write_bytes(b"not a valid image payload")
+            res = convert_file(bad, "JPG", scale_percent=100)
+            self.assertFalse(res.success)
+            self.assertIsNone(res.output)
+
+    def test_missing_file_returns_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does_not_exist.png"
+            res = convert_file(missing, "PNG", scale_percent=100)
+            self.assertFalse(res.success)
+            self.assertIsNone(res.output)
+
+    def test_unsupported_format_returns_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "sample.png"
+            Image.new("RGB", (16, 16), (10, 20, 30)).save(src, "PNG")
+            res = convert_file(src, "UNKNOWN_FMT", scale_percent=100)
+            self.assertFalse(res.success)
+            self.assertIsNone(res.output)
+
+    def test_corrupted_image_returns_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "broken.png"
+            bad.write_bytes(b"not a valid image payload")
+            res = convert_file(bad, "JPG", scale_percent=100)
+            self.assertFalse(res.success)
+            self.assertIsNone(res.output)
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,10 +29,11 @@ def _try_forward_to_existing(paths: list[str]) -> bool:
         socket = QLocalSocket()
         socket.connectToServer(INSTANCE_SERVER_NAME)
         if socket.waitForConnected(200):
-            payload = ("\n".join(paths)).encode("utf-8")
-            socket.write(payload)
-            socket.flush()
-            socket.waitForBytesWritten(500)
+            if paths:
+                payload = ("\n".join(paths)).encode("utf-8")
+                socket.write(payload)
+                socket.flush()
+                socket.waitForBytesWritten(500)
             socket.disconnectFromServer()
             return True
         time.sleep(0.08)
@@ -54,9 +55,11 @@ def main() -> int:
 
     window = SnapScaleWindow(initial_paths=initial_paths)
 
-    QLocalServer.removeServer(INSTANCE_SERVER_NAME)
     server = QLocalServer(app)
-    if server.listen(INSTANCE_SERVER_NAME):
+    if not server.listen(INSTANCE_SERVER_NAME):
+        QLocalServer.removeServer(INSTANCE_SERVER_NAME)
+        server.listen(INSTANCE_SERVER_NAME)
+    if server.isListening():
         def _handle_new_connection() -> None:
             conn = server.nextPendingConnection()
             if conn is None:
