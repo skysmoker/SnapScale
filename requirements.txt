@@ -1,0 +1,6 @@
+PyQt6>=6.7
+Pillow>=10.4
+
+# Optional codecs (install if you need HEIC input or AVIF output on older Pillow builds)
+# pillow-heif>=0.18
+# pillow-avif-plugin>=1.4
