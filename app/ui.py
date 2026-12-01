@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import os
 from pathlib import Path
@@ -289,6 +289,7 @@ class SnapScaleWindow(QWidget):
         self._file_meta: dict[Path, tuple[tuple[int, int] | None, bool, QPixmap | None]] = {}
         self.last_output_dir: Path | None = None
         self.worker: ConvertWorker | None = None
+        self.preview_workers: list[QThread] = []
         self._scale_buttons: dict[int, QPushButton] = {}
 
         self.setStyle(_ArrowProxyStyle(self.style()))
