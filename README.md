@@ -1,4 +1,4 @@
-# SnapScale
+﻿# SnapScale
 
 Fast Windows desktop image converter and resizer built with Python, PyQt6 and Pillow.
 Drop a batch of images into the window, pick a format and a scale, and get converted
@@ -41,7 +41,7 @@ mock-ups.
 
 ## Installation
 
-1. Download `SnapScale-0.3.0-windows-x64.zip` from the
+1. Download `SnapScale-0.4.0-windows-x64.zip` from the
    [Releases](https://github.com/skysmoker/SnapScale/releases) page.
 2. Extract the archive to any folder.
 3. Run `SnapScale.exe`.
@@ -130,3 +130,4 @@ Created by [Ivan Cherkez (@SkySmoker)](https://t.me/SkySmoker).
 ## License
 
 Distributed under the MIT License. See [LICENSE](LICENSE).
+

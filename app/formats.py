@@ -1,6 +1,8 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from dataclasses import dataclass
+
+from PIL import Image
 
 
 def _try_register_heif() -> bool:
@@ -23,7 +25,8 @@ def _try_register_avif() -> bool:
 
 
 HAS_HEIF: bool = _try_register_heif()
-HAS_AVIF: bool = _try_register_avif()
+# Новые версии Pillow умеют AVIF без отдельного плагина.
+HAS_AVIF: bool = _try_register_avif() or ".avif" in Image.registered_extensions()
 
 
 @dataclass(frozen=True)

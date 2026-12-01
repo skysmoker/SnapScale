@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Stop"
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $msixDir = Join-Path $projectRoot "msix"
@@ -9,7 +9,11 @@ $assetsSource = Join-Path $msixDir "Assets"
 $msixOut = Join-Path $msixDir "SnapScale.msix"
 $pfxPath = Join-Path $msixDir "SnapScaleDev.pfx"
 $cerPath = Join-Path $msixDir "SnapScaleDev.cer"
-$pfxPasswordPlain = "SnapScaleDev2026"
+$pfxPasswordPlain = $env:SNAPSCALE_PFX_PASSWORD
+
+if (-not $pfxPasswordPlain) {
+    throw "Задайте пароль сертификата в переменной окружения SNAPSCALE_PFX_PASSWORD."
+}
 
 if (-not (Test-Path $exeSource)) {
     throw "Не найден $exeSource. Сначала соберите dist\SnapScale.exe через PyInstaller."

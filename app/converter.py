@@ -1,15 +1,32 @@
 from __future__ import annotations
 
+import errno
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from app.formats import ImageFormatSpec, SUPPORTED_FORMATS
 from app.logger import logger
 
 VALID_SCALES = (100, 80, 60, 40)
+
+
+def friendly_error(exc: Exception) -> str:
+    """Переводит типовые ошибки Pillow и файловой системы в понятный текст."""
+    if isinstance(exc, PermissionError):
+        return "Нет доступа к файлу или папке"
+    if isinstance(exc, FileNotFoundError):
+        return "Файл не найден"
+    if isinstance(exc, UnidentifiedImageError):
+        return "Файл не является изображением или повреждён"
+    if isinstance(exc, OSError):
+        if getattr(exc, "errno", None) == errno.ENOSPC:
+            return "Недостаточно места на диске"
+        if getattr(exc, "errno", None) in (errno.EACCES, errno.EPERM):
+            return "Нет прав на запись в папку"
+    return str(exc)
 
 
 @dataclass
@@ -117,4 +134,4 @@ def convert_file(
             return ConversionResult(source, output_path, True, "Готово")
     except Exception as exc:
         logger.error("Failed to convert %s to %s: %s", source, format_key, exc)
-        return ConversionResult(source, None, False, str(exc))
+        return ConversionResult(source, None, False, friendly_error(exc))

@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 from PIL import Image, ImageOps
-from PyQt6.QtCore import QSignalBlocker, QSize, Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QSettings, QSignalBlocker, QSize, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QDragEnterEvent,
@@ -73,6 +73,11 @@ def _inspect_image_file(path: Path) -> tuple[tuple[int, int] | None, bool, Image
             return oriented.size, has_alpha, preview
     except Exception:
         return None, False, None
+
+
+def _is_converted_name(path: Path) -> bool:
+    """Собственные результаты конвертации не должны снова попадать в очередь."""
+    return path.stem.endswith("_converted")
 
 
 def _pil_to_qpixmap(img: Image.Image) -> QPixmap:
@@ -190,11 +195,18 @@ class ConvertWorker(QThread):
         self.scale_percent = scale_percent
         self.quality = quality
         self.output_dir = output_dir
+        self._cancelled = False
+
+    def stop(self) -> None:
+        """Просит поток завершиться после текущего файла."""
+        self._cancelled = True
 
     def run(self) -> None:
         results: list[ConversionResult] = []
         total = len(self.files)
         for index, file_path in enumerate(self.files, start=1):
+            if self._cancelled:
+                break
             self.progress.emit(index - 1, total, f"Обработка: {file_path.name}")
             res = convert_file(
                 file_path,
@@ -296,6 +308,7 @@ class SnapScaleWindow(QWidget):
         self._build_ui()
         self._apply_theme()
         self._load_autostart_state()
+        self._load_settings()
         self.remove_btn.setEnabled(False)
         self.clear_btn.setEnabled(False)
         self._refresh_inspector()
@@ -462,6 +475,13 @@ class SnapScaleWindow(QWidget):
             elif key == "AVIF" and not HAS_AVIF:
                 suffix = " (нужен pillow-avif-plugin)"
             self.format_combo.addItem(f"{spec.label}{suffix}", userData=key)
+        # Недоступные кодеки отключаем, чтобы не получать пачку ошибок.
+        for index in range(self.format_combo.count()):
+            key = self.format_combo.itemData(index)
+            if (key == "HEIC" and not HAS_HEIF) or (key == "AVIF" and not HAS_AVIF):
+                item = self.format_combo.model().item(index)
+                if item is not None:
+                    item.setEnabled(False)
         default_idx = self.format_combo.findData("JPG")
         if default_idx >= 0:
             self.format_combo.setCurrentIndex(default_idx)
@@ -963,6 +983,66 @@ class SnapScaleWindow(QWidget):
         self.autostart_checkbox.setChecked(is_autostart_enabled())
         self.autostart_checkbox.blockSignals(False)
 
+    def _settings_store(self) -> QSettings:
+        base = os.environ.get("LOCALAPPDATA")
+        directory = Path(base) / "SnapScale" if base else Path.home() / ".snapscale"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return QSettings(str(directory / "settings.ini"), QSettings.Format.IniFormat)
+
+    def _load_settings(self) -> None:
+        """Восстанавливает формат, масштаб и режим вывода из прошлого запуска."""
+        store = self._settings_store()
+        geometry = store.value("window/geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+
+        format_key = store.value("convert/format", "")
+        if format_key:
+            index = self.format_combo.findData(format_key)
+            item = self.format_combo.model().item(index) if index >= 0 else None
+            if item is not None and item.isEnabled():
+                self.format_combo.setCurrentIndex(index)
+
+        scale_value = store.value("convert/scale", 100)
+        try:
+            self._select_scale(int(scale_value))
+        except (TypeError, ValueError):
+            pass
+
+        quality_value = store.value("convert/quality", None)
+        if quality_value is not None:
+            index = self.quality_combo.findData(int(quality_value))
+            if index >= 0:
+                self.quality_combo.setCurrentIndex(index)
+
+        mode = store.value("output/mode", "source")
+        index = self.output_mode_combo.findData(mode)
+        if index >= 0:
+            self.output_mode_combo.setCurrentIndex(index)
+
+        custom_dir = store.value("output/dir", "")
+        if custom_dir:
+            self._custom_output_dir = Path(str(custom_dir))
+        self._sync_output_dir_controls()
+
+        self.include_subfolders_checkbox.setChecked(store.value("options/subfolders", True, type=bool))
+        self.auto_open_folder_checkbox.setChecked(store.value("options/auto_open", False, type=bool))
+
+    def _save_settings(self) -> None:
+        store = self._settings_store()
+        store.setValue("window/geometry", self.saveGeometry())
+        store.setValue("convert/format", str(self.format_combo.currentData() or ""))
+        store.setValue("convert/scale", int(self.scale_combo.currentData() or 100))
+        store.setValue("convert/quality", self.quality_combo.currentData())
+        store.setValue("output/mode", str(self.output_mode_combo.currentData() or "source"))
+        store.setValue("output/dir", str(self._custom_output_dir) if self._custom_output_dir else "")
+        store.setValue("options/subfolders", self.include_subfolders_checkbox.isChecked())
+        store.setValue("options/auto_open", self.auto_open_folder_checkbox.isChecked())
+        store.sync()
+
     def _on_autostart_toggled(self, checked: bool) -> None:
         ok = set_autostart_enabled(checked)
         if not ok:
@@ -1015,11 +1095,12 @@ class SnapScaleWindow(QWidget):
             if not p.exists():
                 continue
             if p.is_file():
-                collected.append(p)
+                if not _is_converted_name(p):
+                    collected.append(p)
             elif p.is_dir():
                 entries = p.rglob("*") if include_sub else p.iterdir()
                 for item in sorted(entries, key=lambda item: str(item).lower()):
-                    if item.is_file():
+                    if item.is_file() and not _is_converted_name(item):
                         collected.append(item)
         return collected
 
@@ -1085,7 +1166,9 @@ class SnapScaleWindow(QWidget):
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._stop_preview_workers(wait_ms=1000)
         if self.worker is not None and self.worker.isRunning():
-            self.worker.wait(3000)
+            self.worker.stop()
+            self.worker.wait(5000)
+        self._save_settings()
         super().closeEvent(event)
 
     def _on_clear_files(self) -> None:
